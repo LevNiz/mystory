@@ -719,6 +719,10 @@ kbd { font: 12px var(--sans); padding: 1px 6px; border-radius: 6px; border: 1px 
 .checkout__lead { font-size: 17px; color: var(--ink-2); }
 .checkout__fine { margin-top: 12px; font-size: 14px; color: var(--muted); }
 .checkout__actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+.checkout .spinner { margin: 40px auto; }
+.checkout__status { display: flex; align-items: center; gap: 10px; margin-top: 28px; padding: 14px 16px; border-radius: var(--r-sm); background: var(--bg); font-size: 15px; color: var(--ink-2); }
+.dot-pulse { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); animation: pulse-dot 1.2s ease-in-out infinite; }
+@keyframes pulse-dot { 50% { opacity: .3; transform: scale(.7); } }
 
 @media (max-width: 600px) {
   .checkout__actions .btn { width: 100%; }

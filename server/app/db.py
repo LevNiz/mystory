@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS chapter_photos_chapter ON chapter_photos (book_id, ch
 CREATE TABLE IF NOT EXISTS payments (
     uuid        TEXT PRIMARY KEY,
     book_id     TEXT NOT NULL,
-    provider_id INTEGER,
+    provider_id TEXT,
     amount      TEXT NOT NULL,
     status      TEXT NOT NULL DEFAULT 'pending',
     created_at  INTEGER NOT NULL,
@@ -204,7 +204,7 @@ class Database:
         self,
         uuid: str,
         book_id: str,
-        provider_id: int,
+        provider_id: str,
         amount: str,
         email: str,
         pay_url: str,
@@ -294,6 +294,10 @@ class Database:
         rows = self._q("SELECT * FROM payments WHERE uuid = ?", (uuid,))
         return dict(rows[0]) if rows else None
 
+    def payment_by_provider(self, provider_id: str) -> dict[str, Any] | None:
+        rows = self._q("SELECT * FROM payments WHERE provider_id = ? ORDER BY created_at DESC LIMIT 1", (provider_id,))
+        return dict(rows[0]) if rows else None
+
     def pending_payments(self, book_id: str, max_age: int) -> list[dict[str, Any]]:
         rows = self._q(
             "SELECT * FROM payments WHERE book_id = ? AND status = 'pending' AND created_at > ? "
@@ -314,6 +318,15 @@ class Database:
             "UPDATE payments SET status = ?, updated_at = ? WHERE uuid = ?",
             (status, int(time.time()), uuid),
         )
+
+    def transition_payment(self, uuid: str, current: str, target: str) -> bool:
+        """Атомарная смена статуса: webhook, watcher и браузер не обработают оплату дважды."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE payments SET status = ?, updated_at = ? WHERE uuid = ? AND status = ?",
+                (target, int(time.time()), uuid, current),
+            )
+            return cursor.rowcount == 1
 
     # --- События (путь пользователя) ---
 

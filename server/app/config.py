@@ -27,6 +27,10 @@ class Settings:
 
     price_rub: str
 
+    lava_secret_key: str
+    lava_additional_key: str
+    lava_shop_id: str
+
     admin_path: str
     admin_password: str
     admin_allow_ips: frozenset[str]
@@ -38,6 +42,10 @@ class Settings:
     @property
     def ai_enabled(self) -> bool:
         return bool(self.ai_base_url and self.ai_api_key)
+
+    @property
+    def payments_enabled(self) -> bool:
+        return bool(self.lava_secret_key and self.lava_additional_key and self.lava_shop_id)
 
 
 def load_settings() -> Settings:
@@ -56,6 +64,9 @@ def load_settings() -> Settings:
         ai_timeout=float(_env("AI_TIMEOUT_SECONDS", "90") or 90),
         ai_max_concurrent=int(_env("AI_MAX_CONCURRENT", "4") or 4),
         price_rub=_env("PRICE_RUB", "1490.00"),
+        lava_secret_key=_env("LAVA_SECRET_KEY"),
+        lava_additional_key=_env("LAVA_ADDITIONAL_KEY"),
+        lava_shop_id=_env("LAVA_SHOP_ID"),
         # Админка: скрытый адрес и пароль. Пустые — админка выключена.
         admin_path=_env("ADMIN_PATH").strip("/"),
         admin_password=_env("ADMIN_PASSWORD"),

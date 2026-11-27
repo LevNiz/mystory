@@ -453,7 +453,9 @@
         if (!server.features.payments) { go('#/checkout'); return; }
         const res = await api('POST', '/api/pay', { email });
         if (res.paid) { server.paid = true; go('#/full'); return; }
-        go('#/checkout');
+        checkoutData = res.checkout;
+        if (!checkoutData?.payUrl) throw new Error('payment_failed');
+        window.location.assign(checkoutData.payUrl);
       } catch (err) {
         btn.disabled = false;
         btn.innerHTML = `Оплатить ${PRICE} ${icon.arrow}`;
@@ -464,26 +466,77 @@
     });
   }
 
-  // ---------- Оплата ----------
-  // Переходим на платёжную систему Lava. Пока она не подключена, вместо счёта — заглушка:
-  // ответы и e-mail сохранены, человек может вернуться позже.
+  // ---------- Оплата Lava ----------
+  // Счёт создаёт сервер. После возврата с Lava статус подтверждается нашим сервером
+  // через API провайдера — успешный редирект сам по себе доступ не открывает.
 
-  function renderCheckout() {
+  let checkoutData = null;
+
+  async function renderCheckout() {
     if (server.paid) return renderPaidDone();
     track('checkout_view');
-    const email = state.profile.email;
     app.innerHTML = `
     <div class="offer">
       ${aura(205, 'aura--offer-a')}
       <header class="offer__bar">${logo()}<a class="btn btn--ghost btn--sm" href="#/offer">${icon.back}<span class="hide-sm">Назад</span></a></header>
+      <main class="offer__card checkout" id="checkout"><div class="spinner" aria-hidden="true"></div></main>
+    </div>`;
+    if (!checkoutData) {
+      try {
+        const result = await api('GET', '/api/pay/current');
+        if (result.paid) { server.paid = true; server.purchased = true; renderPaidDone(); return; }
+        checkoutData = result.checkout;
+      } catch (e) { checkoutData = null; }
+    }
+    const box = document.getElementById('checkout');
+    if (!box) return;
+    if (!checkoutData) { go('#/offer'); return; }
+    const c = checkoutData;
+    const amount = `${Number(c.amount).toLocaleString('ru-RU')} ₽`;
+    box.innerHTML = `
+      <p class="eyebrow">Полная книга моей жизни</p>
+      <h1>Проверяем оплату ${amount}</h1>
+      <p class="checkout__lead">Если страница Lava закрылась, оплату можно продолжить по кнопке ниже. Доступ откроется автоматически после подтверждения.</p>
+      <a class="btn btn--dark btn--lg" href="${esc(c.payUrl)}" rel="noopener">Перейти к оплате ${icon.arrow}</a>
+      <p class="checkout__fine">Книга будет привязана к ${esc(c.email)}.</p>
+      <div class="checkout__status" role="status" aria-live="polite"><span class="dot-pulse" aria-hidden="true"></span><span id="pay-status">Ждём подтверждения от Lava…</span></div>`;
+    pollPayment('#/checkout');
+  }
+
+  function pollPayment(hash) {
+    let tries = 0;
+    const tick = async () => {
+      if (location.hash !== hash) return;
+      tries++;
+      try {
+        const res = await api('POST', '/api/pay/check');
+        if (res.paid) {
+          server.paid = true; server.purchased = true; checkoutData = null;
+          await flush(); renderPaidDone(); return;
+        }
+        if (res.status === 'failed' || res.status === 'mismatch') { go('#/payment-failed'); return; }
+      } catch (e) { /* временная ошибка — повторим */ }
+      const status = document.getElementById('pay-status');
+      if (status && tries > 100) status.textContent = 'Если деньги списались, подтверждение может занять пару минут. Страницу можно обновить.';
+      setTimeout(tick, tries < 60 ? 3000 : 10000);
+    };
+    tick();
+  }
+
+  function renderPaymentFailed() {
+    checkoutData = null;
+    track('payment_failed');
+    app.innerHTML = `
+    <div class="offer">
+      ${aura(205, 'aura--offer-a')}
+      <header class="offer__bar">${logo()}</header>
       <main class="offer__card checkout">
-        <p class="eyebrow">Полная книга моей жизни</p>
-        <h1>Оплата скоро откроется</h1>
-        <p class="checkout__lead">Мы подключаем новую платёжную систему. Это займёт несколько дней — твои ответы сохранены, ничего не потеряется.</p>
-        ${email ? `<p class="checkout__fine">Твой e-mail ${esc(email)} мы запомнили для чека.</p>` : ''}
+        <p class="eyebrow">Оплата не завершена</p>
+        <h1>Попробуем ещё раз?</h1>
+        <p class="checkout__lead">Деньги не списаны или платёж был отменён. Ответы и прогресс книги сохранены.</p>
         <div class="checkout__actions">
-          <a class="btn btn--dark btn--lg" href="${freeDone() ? '#/book' : '#/free'}">Вернуться к книге ${icon.arrow}</a>
-          <a class="btn btn--ghost btn--lg" href="mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent('Полная книга')}">Написать нам</a>
+          <a class="btn btn--dark btn--lg" href="#/offer">Вернуться к оплате ${icon.arrow}</a>
+          <a class="btn btn--ghost btn--lg" href="${freeDone() ? '#/book' : '#/free'}">Вернуться к книге</a>
         </div>
       </main>
     </div>`;
@@ -1341,6 +1394,9 @@
       if (hash === '#/paid') { location.replace('#/checkout'); return; }
       document.title = 'Оплата — Книга моей жизни';
       renderCheckout();
+    } else if (hash === '#/payment-failed') {
+      document.title = 'Оплата не завершена — Книга моей жизни';
+      renderPaymentFailed();
     } else if (hash === '#/book' || hash === '#/example') {
       document.title = hash === '#/book' ? TITLES.book : TITLES.example;
       if (hash === '#/example') track('example_view');

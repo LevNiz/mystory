@@ -31,6 +31,7 @@ from .ai import AIBusy, AIClient, AIError
 from .config import load_settings
 from .content import Content, gendered
 from .db import Database
+from .lava import Lava, verdict as lava_verdict
 from .telegram import Telegram, backup_bytes, esc as tg_esc, status_text
 from .pricing import PROMO_COOKIE, normalize_code, quote
 
@@ -45,6 +46,11 @@ content = Content(settings.web_dir / "js" / "questions.js")
 FULL_QUESTIONS = sum(len(c.questions) for cid, c in content.full_chapters.items() if cid != "intro")
 ai: AIClient | None = None
 tg = Telegram(settings.tg_bot_token, db, settings.tg_admin_chats, settings.tg_link_code)
+lava = (
+    Lava(settings.lava_secret_key, settings.lava_additional_key, settings.lava_shop_id)
+    if settings.payments_enabled
+    else None
+)
 _background: set[asyncio.Task] = set()
 
 
@@ -77,6 +83,12 @@ BOOKS_PER_IP_DAY = 100
 STATE_SAVES_PER_BOOK_10MIN = 400
 EVENTS_PER_VISITOR_HOUR = 400
 RECOVERY_PER_IP_HOUR = 60
+PAYMENTS_PER_EMAIL_DAY = 5
+PAYMENTS_PER_IP_DAY = 30
+PAYMENTS_PER_BOOK_HOUR = 10
+
+PAYMENT_DESCRIPTION = "Полная версия «Книги моей жизни»"
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 CHAPTER_ID = re.compile(r"^[a-z]{2,12}$")
 QUESTION_ID = re.compile(r"^[a-z0-9-]{2,20}$")
@@ -124,6 +136,18 @@ async def monitor() -> None:
         await asyncio.sleep(300)
 
 
+async def payment_watcher() -> None:
+    """Подстраховка webhook: раз в минуту сверяет свежие ожидающие счета с Lava."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            for payment in await asyncio.to_thread(db.recent_pending, 2 * DAY):
+                await check_payment(payment)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("payment_watcher_failed")
+            alert(f"⚠️ Ошибка проверки платежей Lava: {tg_esc(exc)}", "lava_watcher", 1800)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global ai
@@ -137,7 +161,10 @@ async def lifespan(_: FastAPI):
             settings.ai_max_concurrent,
         )
     log.info("start ai=%s payments=%s", bool(ai), PAYMENTS_ENABLED)
-    tasks = [asyncio.create_task(t) for t in (monitor(), tg.poll_link())]
+    coroutines = [monitor(), tg.poll_link()]
+    if lava:
+        coroutines.append(payment_watcher())
+    tasks = [asyncio.create_task(t) for t in coroutines]
     alert("🟢 Сервер «Книги моей жизни» запущен", "startup", 600)
     yield
     for task in tasks:
@@ -332,7 +359,7 @@ def price_quote(request: Request) -> dict[str, Any]:
 
 
 def features(request: Request) -> dict[str, Any]:
-    return {"ai": bool(ai), "payments": PAYMENTS_ENABLED, "fullFree": full_free(), **price_quote(request)}
+    return {"ai": bool(ai), "payments": bool(lava), "fullFree": full_free(), **price_quote(request)}
 
 
 # ---------- Книга ----------
@@ -650,13 +677,59 @@ async def ai_followup(request: Request) -> dict[str, list[str]]:
     return {"questions": questions}
 
 
-# ---------- Оплата ----------
-# Платёжная система меняется на Lava. Пока она не подключена, оплата выключена:
-# предложение и форма остаются, а вместо счёта интерфейс показывает заглушку.
-# Подтверждать оплату будем так же, как раньше: запросом статуса в API провайдера,
-# а не по телу входящего уведомления.
+# ---------- Оплата Lava ----------
 
-PAYMENTS_ENABLED = False
+PAYMENTS_ENABLED = bool(lava)
+
+
+async def check_payment(payment: dict[str, Any]) -> str:
+    """Сверяет счёт через API Lava и открывает книгу только при строгом совпадении."""
+    if lava is None or not payment.get("provider_id"):
+        return "pending"
+    try:
+        remote = await lava.status(payment["uuid"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("lava_check_failed uuid=%s error=%s", payment["uuid"], exc)
+        alert(f"🟠 Не удаётся проверить платёж в Lava: {tg_esc(exc)}", "lava_check", 1800)
+        return "pending"
+    result = lava_verdict(
+        remote,
+        payment["uuid"],
+        str(payment["provider_id"]),
+        lava.shop_id,
+        payment["amount"],
+    )
+    log.info("lava_check uuid=%s result=%s status=%s", payment["uuid"], result, remote.get("status"))
+    if result in {"paid", "failed", "mismatch"}:
+        claimed = await asyncio.to_thread(db.transition_payment, payment["uuid"], "pending", result)
+        if not claimed:
+            return result
+        book = await asyncio.to_thread(db.book_by_id, payment["book_id"])
+        meta = {"amount": payment["amount"], "promo": payment.get("promo")}
+        if result == "paid":
+            await asyncio.to_thread(db.mark_paid, payment["book_id"])
+            if payment.get("email"):
+                await asyncio.to_thread(db.set_book_email, payment["book_id"], payment["email"])
+            await asyncio.to_thread(track, "paid", None, book, meta)
+            promo = f" · промокод {tg_esc(payment['promo'])}" if payment.get("promo") else ""
+            alert(
+                f"💰 <b>Оплата {float(payment['amount']):.0f} ₽</b>{promo}\n"
+                f"книга {payment['book_id'][:8]} · Lava {tg_esc(payment['provider_id'])}"
+            )
+        else:
+            await asyncio.to_thread(track, "payment_failed", None, book, {**meta, "status": result})
+            if result == "mismatch":
+                alert(f"🔴 Несовпадение данных счёта Lava: заказ {payment['uuid']}", "lava_mismatch", 300)
+    return result
+
+
+def checkout(payment: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "amount": payment["amount"],
+        "email": payment.get("email") or "",
+        "payUrl": payment.get("pay_url") or "",
+        "createdAt": payment["created_at"],
+    }
 
 
 @app.post("/api/pay")
@@ -664,7 +737,114 @@ async def pay(request: Request) -> dict[str, Any]:
     book = require_book(request)
     if book["paid"]:
         return {"paid": True}
-    raise HTTPException(status_code=503, detail="payments_disabled")
+    if lava is None:
+        raise HTTPException(status_code=503, detail="payments_disabled")
+    body = await read_json(request)
+    email = str(body.get("email") or "").strip().lower()
+    if len(email) > 120 or not EMAIL.match(email):
+        raise HTTPException(status_code=400, detail="bad_email")
+
+    offer = await asyncio.to_thread(price_quote, request)
+    amount = offer["price"]
+    promo_code = offer["promo"]["code"] if offer["promo"] else None
+    existing = await asyncio.to_thread(db.open_payment, book["id"], 50 * 60)
+    if existing and existing.get("email") == email and existing["amount"] == amount and existing.get("pay_url"):
+        return {"paid": False, "checkout": checkout(existing)}
+
+    rate(f"pay:{book['id']}", 3600, PAYMENTS_PER_BOOK_HOUR)
+    rate(f"pay-email:{hashlib.sha256(email.encode()).hexdigest()[:20]}", DAY, PAYMENTS_PER_EMAIL_DAY)
+    rate(f"pay-ip:{client_ip(request)}", DAY, PAYMENTS_PER_IP_DAY)
+    payment_uuid = str(uuid_lib.uuid4())
+    try:
+        created = await lava.create(
+            payment_uuid,
+            amount,
+            email,
+            PAYMENT_DESCRIPTION,
+            f"{settings.public_url}/pay/success",
+            f"{settings.public_url}/pay/fail",
+            f"{settings.public_url}/webhook/lava",
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.error("lava_create_error book=%s error=%s", book["id"], exc)
+        alert(f"🔴 Не создаётся платёж в Lava: {tg_esc(exc)}", "lava_create", 900)
+        raise HTTPException(status_code=502, detail="payment_failed") from None
+    await asyncio.to_thread(
+        db.add_payment,
+        payment_uuid,
+        book["id"],
+        created.invoice_id,
+        amount,
+        email,
+        created.url,
+        None,
+        promo_code,
+        offer["basePrice"],
+    )
+    log.info(
+        "payment_created provider=lava book=%s uuid=%s invoice=%s amount=%s promo=%s",
+        book["id"], payment_uuid, created.invoice_id, amount, promo_code,
+    )
+    track("payment_created", request, book, {"amount": amount, "promo": promo_code})
+    payment = await asyncio.to_thread(db.payment, payment_uuid)
+    return {"paid": False, "checkout": checkout(payment)}  # type: ignore[arg-type]
+
+
+@app.get("/api/pay/current")
+async def pay_current(request: Request) -> dict[str, Any]:
+    book = require_book(request)
+    if book["paid"]:
+        return {"paid": True, "checkout": None}
+    payment = await asyncio.to_thread(db.open_payment, book["id"], 60 * 60)
+    return {"paid": False, "checkout": checkout(payment) if payment and payment.get("pay_url") else None}
+
+
+@app.post("/api/pay/check")
+async def pay_check(request: Request) -> dict[str, Any]:
+    book = require_book(request)
+    if book["paid"]:
+        return {"paid": True, "status": "paid"}
+    rate(f"paycheck:{book['id']}", 60, 30)
+    status = "pending"
+    for payment in await asyncio.to_thread(db.pending_payments, book["id"], 2 * DAY):
+        status = await check_payment(payment)
+        if status == "paid":
+            return {"paid": True, "status": "paid"}
+    return {"paid": False, "status": status}
+
+
+@app.post("/webhook/lava")
+async def lava_webhook(request: Request) -> Response:
+    """Проверяет подпись webhook, затем независимо сверяет статус через Lava API."""
+    if lava is None:
+        return Response("disabled", status_code=503)
+    body = await request.body()
+    if len(body) > 100_000 or not lava.valid_webhook(body, request.headers.get("signature", "")):
+        log.warning("lava_webhook_invalid_signature")
+        return Response("forbidden", status_code=403)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return Response("bad request", status_code=400)
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+    order_id = str(data.get("order_id") or data.get("orderId") or "") if isinstance(data, dict) else ""
+    invoice_id = str(data.get("id") or data.get("invoice_id") or data.get("invoiceId") or "") if isinstance(data, dict) else ""
+    payment = await asyncio.to_thread(db.payment, order_id) if order_id else None
+    if payment is None and invoice_id:
+        payment = await asyncio.to_thread(db.payment_by_provider, invoice_id)
+    if payment and payment["status"] == "pending":
+        await check_payment(payment)
+    return Response("ok")
+
+
+@app.get("/pay/success")
+async def pay_success() -> Response:
+    return RedirectResponse("/#/checkout", status_code=302)
+
+
+@app.get("/pay/fail")
+async def pay_fail() -> Response:
+    return RedirectResponse("/#/payment-failed", status_code=302)
 
 
 @app.get("/p/{code}")
