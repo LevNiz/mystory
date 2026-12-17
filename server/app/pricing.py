@@ -30,6 +30,8 @@ def base_price(db: Any, default: str) -> str:
 
 
 def discounted(base: str, percent: int) -> str:
+    if percent >= 100:
+        return money(Decimal("0"))
     value = Decimal(base) * (Decimal(100) - Decimal(percent)) / Decimal(100)
     return money(max(value, MIN_PRICE))
 
@@ -39,12 +41,19 @@ def normalize_code(raw: str) -> str | None:
     return code if PROMO_CODE.match(code) else None
 
 
+def promo_usable(promo: dict[str, Any] | None) -> bool:
+    if not promo or not promo["active"]:
+        return False
+    max_uses = promo.get("max_uses")
+    return max_uses is None or int(promo.get("uses") or 0) < int(max_uses)
+
+
 def active_promo(db: Any, cookie_value: str | None) -> dict[str, Any] | None:
     code = normalize_code(cookie_value or "")
     if not code:
         return None
     promo = db.promo(code)
-    return promo if promo and promo["active"] else None
+    return promo if promo_usable(promo) else None
 
 
 def quote(db: Any, default: str, cookie_value: str | None) -> dict[str, Any]:
@@ -53,8 +62,9 @@ def quote(db: Any, default: str, cookie_value: str | None) -> dict[str, Any]:
     promo = active_promo(db, cookie_value)
     if promo is None:
         return {"price": base, "basePrice": base, "promo": None}
+    percent = int(promo["percent"])
     return {
-        "price": discounted(base, int(promo["percent"])),
+        "price": discounted(base, percent),
         "basePrice": base,
-        "promo": {"code": promo["code"], "percent": int(promo["percent"])},
+        "promo": {"code": promo["code"], "percent": percent, "free": percent == 100},
     }

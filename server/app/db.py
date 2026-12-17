@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS promos (
     note        TEXT NOT NULL DEFAULT '',
     visits      INTEGER NOT NULL DEFAULT 0,
     uniques     INTEGER NOT NULL DEFAULT 0,
+    max_uses    INTEGER,
+    uses        INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -104,6 +106,7 @@ class Database:
             for table, column in (
                 ("payments", "email TEXT"), ("payments", "pay_url TEXT"), ("payments", "qr_link TEXT"),
                 ("payments", "promo TEXT"), ("payments", "base_amount TEXT"),
+                ("promos", "max_uses INTEGER"), ("promos", "uses INTEGER NOT NULL DEFAULT 0"),
                 ("books", "visitor TEXT"), ("books", "source TEXT"), ("books", "last_seen INTEGER"),
                 ("books", "last_ip TEXT"), ("books", "last_ua TEXT"), ("books", "email TEXT"),
             ):
@@ -244,20 +247,20 @@ class Database:
         rows = self._q("SELECT * FROM promos WHERE code = ?", (code,))
         return dict(rows[0]) if rows else None
 
-    def add_promo(self, code: str, percent: int, note: str) -> bool:
+    def add_promo(self, code: str, percent: int, note: str, max_uses: int | None = None) -> bool:
         try:
             self._q(
-                "INSERT INTO promos (code, percent, note, created_at) VALUES (?, ?, ?, ?)",
-                (code, percent, note, int(time.time())),
+                "INSERT INTO promos (code, percent, note, max_uses, created_at) VALUES (?, ?, ?, ?, ?)",
+                (code, percent, note, max_uses, int(time.time())),
             )
             return True
         except sqlite3.IntegrityError:
             return False
 
-    def update_promo(self, code: str, percent: int, active: bool, note: str) -> None:
+    def update_promo(self, code: str, percent: int, active: bool, note: str, max_uses: int | None = None) -> None:
         self._q(
-            "UPDATE promos SET percent = ?, active = ?, note = ? WHERE code = ?",
-            (percent, int(active), note, code),
+            "UPDATE promos SET percent = ?, active = ?, note = ?, max_uses = ? WHERE code = ?",
+            (percent, int(active), note, max_uses, code),
         )
 
     def delete_promo(self, code: str) -> None:
@@ -269,6 +272,35 @@ class Database:
             "UPDATE promos SET visits = visits + 1, uniques = uniques + ? WHERE code = ?",
             (int(unique), code),
         )
+
+    def increment_promo_uses(self, code: str) -> None:
+        self._q("UPDATE promos SET uses = uses + 1 WHERE code = ?", (code,))
+
+    def redeem_free_promo(self, code: str, book_id: str, email: str | None = None) -> bool:
+        """Атомарно активирует промокод на 100% скидку и открывает полную книгу."""
+        now = int(time.time())
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = self._conn.execute(
+                    "UPDATE promos SET uses = uses + 1 "
+                    "WHERE code = ? AND active = 1 AND percent = 100 AND (max_uses IS NULL OR uses < max_uses)",
+                    (code,),
+                )
+                if cursor.rowcount != 1:
+                    self._conn.execute("ROLLBACK")
+                    return False
+                self._conn.execute(
+                    "UPDATE books SET paid = 1, paid_at = COALESCE(paid_at, ?) WHERE id = ?",
+                    (now, book_id),
+                )
+                if email:
+                    self._conn.execute("UPDATE books SET email = ? WHERE id = ?", (email, book_id))
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def promos_with_stats(self) -> list[dict[str, Any]]:
         rows = self._q(
@@ -396,7 +428,10 @@ class Database:
         rows = self._q(
             """SELECT b.id, b.created_at, b.paid, b.source, b.last_seen, b.data,
                       (SELECT GROUP_CONCAT(name, ' → ') FROM (SELECT name FROM events e WHERE e.book_id = b.id ORDER BY e.at DESC LIMIT 6)) AS last_events,
-                      (SELECT promo FROM payments p WHERE p.book_id = b.id AND p.promo IS NOT NULL LIMIT 1) AS promo
+                      COALESCE(
+                          (SELECT promo FROM payments p WHERE p.book_id = b.id AND p.promo IS NOT NULL LIMIT 1),
+                          (SELECT json_extract(e.meta, '$.promo') FROM events e WHERE e.book_id = b.id AND e.name = 'promo_redeemed' LIMIT 1)
+                      ) AS promo
                FROM books b ORDER BY COALESCE(b.last_seen, b.updated_at) DESC LIMIT ?""",
             (limit,),
         )

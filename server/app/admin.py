@@ -180,10 +180,11 @@ def build_router(
         raw_code = str(form.get("code", "")).strip()
         code = normalize_code(raw_code) if raw_code else random_code()
         percent = to_percent(form.get("percent"))
-        if code is None or percent is None:
+        limit_ok, max_uses = to_max_uses(form.get("max_uses"))
+        if code is None or percent is None or not limit_ok:
             return back("bad_promo")
-        ok = await asyncio.to_thread(db.add_promo, code, percent, str(form.get("note", ""))[:120])
-        await asyncio.to_thread(audit, request, "admin_promo_add", {"code": code, "percent": percent})
+        ok = await asyncio.to_thread(db.add_promo, code, percent, str(form.get("note", ""))[:120], max_uses)
+        await asyncio.to_thread(audit, request, "admin_promo_add", {"code": code, "percent": percent, "max_uses": max_uses})
         return back("promo_added" if ok else "promo_exists")
 
     @router.post(f"{base}/promo/{{code}}")
@@ -193,10 +194,11 @@ def build_router(
         form = await request.form()
         normalized = normalize_code(code)
         percent = to_percent(form.get("percent"))
-        if normalized is None or percent is None:
+        limit_ok, max_uses = to_max_uses(form.get("max_uses"))
+        if normalized is None or percent is None or not limit_ok:
             return back("bad_promo")
         await asyncio.to_thread(
-            db.update_promo, normalized, percent, form.get("active") == "1", str(form.get("note", ""))[:120]
+            db.update_promo, normalized, percent, form.get("active") == "1", str(form.get("note", ""))[:120], max_uses
         )
         return back("promo_saved")
 
@@ -226,7 +228,18 @@ def to_percent(raw: Any) -> int | None:
         value = int(str(raw).strip())
     except ValueError:
         return None
-    return value if 1 <= value <= 99 else None
+    return value if 1 <= value <= 100 else None
+
+
+def to_max_uses(raw: Any) -> tuple[bool, int | None]:
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return True, None
+    try:
+        value = int(text)
+    except ValueError:
+        return False, None
+    return (True, value) if 1 <= value <= 100_000 else (False, None)
 
 
 def collect(db: Any, default_price: str) -> dict[str, Any]:
@@ -252,7 +265,7 @@ MESSAGES = {
     "promo_saved": ("ok", "Промокод сохранён"),
     "promo_deleted": ("ok", "Промокод удалён — ссылка больше не даёт скидку, история оплат сохранена"),
     "promo_exists": ("err", "Такой промокод уже есть"),
-    "bad_promo": ("err", "Код — латиница, цифры, «-» и «_», 2–32 символа; скидка — от 1 до 99 %"),
+    "bad_promo": ("err", "Код — латиница, цифры, «-» и «_», 2–32 символа; скидка — от 1 до 100 %; лимит — пусто или число от 1"),
 }
 
 STATUS = {"paid": "оплачен", "pending": "ожидает", "failed": "не оплачен", "mismatch": "не совпал"}
@@ -341,7 +354,7 @@ def dashboard(base: str, public_url: str, data: dict[str, Any], msg: str) -> str
     totals = data["totals"]
     price = data["price"]
     promo_rows = "".join(promo_row(base, public_url, p, price) for p in data["promos"]) or (
-        '<tr><td colspan="10" class="muted">Промокодов пока нет</td></tr>'
+        '<tr><td colspan="11" class="muted">Промокодов пока нет</td></tr>'
     )
     payment_rows = "".join(
         f"""<tr><td>{when(p["created_at"])}</td><td>{rub(p["amount"])}</td>
@@ -381,13 +394,14 @@ def dashboard(base: str, public_url: str, data: dict[str, Any], msg: str) -> str
 <section class="card"><h2>Промокоды</h2>
 <form class="inline" method="post" action="{base}/promo">
   <input type="text" name="code" placeholder="КОД (пусто — случайный)" maxlength="32">
-  <input type="number" name="percent" min="1" max="99" placeholder="%" required>
+  <input type="number" name="percent" min="1" max="100" placeholder="%" required>
+  <input type="number" name="max_uses" min="1" placeholder="Лимит (∞)" title="Максимум активаций (пусто — без лимита)">
   <input type="text" name="note" placeholder="Заметка: канал, блогер…" maxlength="120">
   <button type="submit">Создать</button>
 </form><br>
-<table><thead><tr><th>Код</th><th>Скидка</th><th>Цена</th><th>Ссылка</th><th>Переходы</th><th>Уник.</th><th>Счета</th><th>Оплаты</th><th>Выручка</th><th></th></tr></thead>
+<table><thead><tr><th>Код</th><th>Скидка и лимит</th><th>Цена</th><th>Ссылка</th><th>Переходы</th><th>Уник.</th><th>Активации</th><th>Счета</th><th>Оплаты</th><th>Выручка</th><th></th></tr></thead>
 <tbody>{promo_rows}</tbody></table>
-<p class="muted">Переходы — открытия ссылки, уникальные — по браузерам. Счета — сколько раз нажали «Оплатить» с этим кодом.</p>
+<p class="muted">Скидка 100 % открывает полную книгу бесплатно без оплаты — для блогера удобно указать лимит 1. Переходы — открытия ссылки, уникальные — по браузерам.</p>
 </section>
 
 <section class="card"><h2>Последние платежи</h2>
@@ -400,17 +414,26 @@ def dashboard(base: str, public_url: str, data: dict[str, Any], msg: str) -> str
 def promo_row(base: str, public_url: str, p: dict[str, Any], price: str) -> str:
     code = esc(p["code"])
     link = f"{public_url}/p/{p['code']}"
+    percent = int(p["percent"])
+    uses = int(p.get("uses") or 0)
+    max_uses = p.get("max_uses")
+    exhausted = max_uses is not None and uses >= int(max_uses)
     conversion = f"{p['paid'] / p['uniques'] * 100:.0f} %" if p["uniques"] else "—"
-    return f"""<tr class="{'' if p['active'] else 'off'}">
+    price_cell = '<span class="tag paid">бесплатно</span>' if percent == 100 else rub(discounted(price, percent))
+    uses_cell = f"<b>{uses}</b> / {int(max_uses)}" if max_uses is not None else f"{uses} / ∞"
+    if exhausted:
+        uses_cell += ' <span class="tag">лимит</span>'
+    return f"""<tr class="{'' if p['active'] and not exhausted else 'off'}">
 <td><span class="code">{code}</span><br><span class="muted">{esc(p['note'])}</span></td>
 <td colspan="1"><form class="inline" method="post" action="{base}/promo/{code}">
-  <input type="number" name="percent" min="1" max="99" value="{p['percent']}"> %
-  <input type="hidden" name="note" value="{esc(p['note'])}">
+  <input type="number" name="percent" min="1" max="100" value="{percent}" style="width:74px"> %
+  <input type="number" name="max_uses" min="1" value="{'' if max_uses is None else int(max_uses)}" placeholder="∞" title="Лимит активаций" style="width:74px">
   <label><input type="checkbox" name="active" value="1" {'checked' if p['active'] else ''}> вкл</label>
+  <input type="hidden" name="note" value="{esc(p['note'])}">
   <button class="ghost" type="submit">OK</button></form></td>
-<td>{rub(discounted(price, int(p['percent'])))}</td>
+<td>{price_cell}</td>
 <td><span class="link">{esc(link)}</span></td>
-<td>{p['visits']}</td><td>{p['uniques']}</td><td>{p['checkouts']}</td>
+<td>{p['visits']}</td><td>{p['uniques']}</td><td>{uses_cell}</td><td>{p['checkouts']}</td>
 <td><b>{p['paid']}</b> <span class="muted">({conversion})</span></td><td>{rub(p['revenue'])}</td>
 <td><details class="del"><summary>Удалить</summary>
   <form method="post" action="{base}/promo/{code}/delete"><span class="muted">Точно удалить {code}?</span>

@@ -20,12 +20,13 @@
   let server = { paid: false, exists: false, ai: {}, photos: {}, features: { ai: false, payments: false, price: '1490.00' } };
   let PRICE = '1 490 ₽';
   let BASE_PRICE = PRICE;
-  let PROMO = null; // { code, percent } — если человек пришёл по ссылке с промокодом
+  let PROMO = null; // { code, percent, free } — если человек пришёл по ссылке с промокодом
   let FREE_FULL = false; // админка включила полную книгу бесплатно для всех
+  const isFreePromo = () => Boolean(PROMO && (PROMO.free || PROMO.percent === 100));
   const rub = (v) => `${Number(v).toLocaleString('ru-RU')} ₽`;
   // Цена с учётом промокода: зачёркнутая старая + новая.
   const priceHtml = () => (PROMO || FREE_FULL ? `<strong>${PRICE}</strong><s>${BASE_PRICE}</s>` : `<strong>${PRICE}</strong>`);
-  const promoNote = () => (PROMO ? `<p class="promo-note">${icon.spark} Промокод ${esc(PROMO.code)}: скидка ${PROMO.percent}% на полную книгу</p>` : '');
+  const promoNote = () => (PROMO ? `<p class="promo-note">${icon.spark} Промокод ${esc(PROMO.code)}: ${isFreePromo() ? 'полная книга бесплатно' : `скидка ${PROMO.percent}% на полную книгу`}</p>` : '');
 
   async function api(method, url, body) {
     const opts = { method, credentials: 'same-origin', headers: {} };
@@ -49,9 +50,9 @@
     const s = await api('GET', '/api/state');
     server = { paid: s.paid, purchased: s.purchased, exists: s.exists, ai: s.ai || {}, photos: s.photos || {}, features: s.features };
     FREE_FULL = Boolean(s.features.fullFree);
-    PRICE = FREE_FULL ? '0 ₽' : rub(s.features.price);
-    BASE_PRICE = rub(s.features.basePrice || s.features.price);
     PROMO = s.features.promo || null;
+    PRICE = FREE_FULL || isFreePromo() ? '0 ₽' : rub(s.features.price);
+    BASE_PRICE = rub(s.features.basePrice || s.features.price);
     const d = s.data || {};
     const base = emptyData();
     state = { ...base, ...d, profile: { ...base.profile, ...d.profile }, book: { ...base.book, ...d.book, aiSig: { ...(d.book && d.book.aiSig) } } };
@@ -261,7 +262,7 @@
     <section class="hero">
       ${aura(24, 'aura--hero-a')}${aura(265, 'aura--hero-b')}${aura(165, 'aura--hero-c')}
       <div class="hero__copy">
-        <p class="pill">${icon.spark} ${FREE_FULL && !server.purchased ? 'Сейчас полная книга — бесплатно' : server.paid ? 'Полная версия открыта' : PROMO ? `Промокод ${esc(PROMO.code)}: −${PROMO.percent}% на полную книгу` : '12 вопросов — бесплатно'}</p>
+        <p class="pill">${icon.spark} ${FREE_FULL && !server.purchased ? 'Сейчас полная книга — бесплатно' : server.paid ? 'Полная версия открыта' : PROMO ? (isFreePromo() ? `Промокод ${esc(PROMO.code)}: полная книга бесплатно` : `Промокод ${esc(PROMO.code)}: −${PROMO.percent}% на полную книгу`) : '12 вопросов — бесплатно'}</p>
         <h1>Интервью <em>с самим собой</em></h1>
         <p class="hero__sub">Твоя автобиография за один час</p>
         <p class="hero__text">Ответь на несколько вопросов — голосом или текстом — и мы соберём полноценную автобиографию всей твоей жизни.</p>
@@ -349,7 +350,7 @@
         </article>
         <article class="plan plan--main">
           ${aura(24, 'aura--plan')}
-          <h3 class="plan__name">Полная книга моей жизни <span class="tag">${FREE_FULL && !server.purchased ? 'сейчас бесплатно' : server.paid ? 'уже твоя' : 'единоразово'}</span></h3>
+          <h3 class="plan__name">Полная книга моей жизни <span class="tag">${FREE_FULL && !server.purchased ? 'сейчас бесплатно' : server.paid ? 'уже твоя' : isFreePromo() ? 'по промокоду' : 'единоразово'}</span></h3>
           <p class="plan__price">${priceHtml()}<span>без подписки</span></p>
           ${promoNote()}
           <ul class="checks">
@@ -360,7 +361,7 @@
             <li>${icon.check} Название книги и посвящение</li>
             <li>${icon.check} Красиво оформленный PDF для печати</li>
           </ul>
-          <a class="btn btn--dark btn--lg btn--block" href="${server.paid ? '#/full' : '#/offer'}">${server.paid ? 'Открыть полную книгу' : 'Хочу полную книгу'} ${icon.arrow}</a>
+          <a class="btn btn--dark btn--lg btn--block" href="${server.paid ? '#/full' : '#/offer'}">${server.paid ? 'Открыть полную книгу' : isFreePromo() ? 'Открыть по промокоду' : 'Хочу полную книгу'} ${icon.arrow}</a>
         </article>
       </div>
       <p class="pricing__gift">Отличный подарок родителям и близким — их история тоже важна.</p>
@@ -398,6 +399,8 @@
 
   function renderOffer() {
     if (server.paid) return renderPaidDone(false);
+    const freePromo = isFreePromo();
+    const buyLabel = freePromo ? 'Открыть полную книгу бесплатно' : `Оплатить ${PRICE}`;
     app.innerHTML = `
     <div class="offer">
       ${aura(24, 'aura--offer-a')}${aura(265, 'aura--offer-b')}
@@ -417,16 +420,16 @@
             <li>${icon.check} PDF для сохранения и печати</li>
           </ul>
           <form class="offer__buy" id="buy-form" novalidate>
-            <p class="plan__price">${priceHtml()}<span>единоразово</span></p>
+            <p class="plan__price">${priceHtml()}<span>${freePromo ? 'по промокоду' : 'единоразово'}</span></p>
             ${promoNote()}
             <p class="offer__note">Без подписки. Твои ответы бесплатной части уже войдут в книгу.</p>
             <label class="offer__email">E-mail <span class="req">обязательно</span>
               <input type="email" id="buy-email" name="email" autocomplete="email" inputmode="email" required placeholder="you@example.ru" value="${esc(state.profile.email || '')}" aria-describedby="buy-email-hint">
             </label>
-            <p class="offer__hint" id="buy-email-hint">Сюда придёт чек, и к этому адресу привяжем книгу — если потеряешь доступ, восстановим по нему.</p>
+            <p class="offer__hint" id="buy-email-hint">${freePromo ? 'К этому адресу привяжем книгу — если потеряешь доступ, восстановим по нему.' : 'Сюда придёт чек, и к этому адресу привяжем книгу — если потеряешь доступ, восстановим по нему.'}</p>
             <p class="offer__error" id="buy-error" role="alert" hidden></p>
-            <button type="submit" class="btn btn--dark btn--lg btn--block" id="buy" ${server.paid ? 'disabled' : ''}>${server.paid ? 'Уже оплачено' : `Оплатить ${PRICE}`} ${icon.arrow}</button>
-            <p class="offer__legal">Нажимая «Оплатить», ты принимаешь <a href="/agreement.html" target="_blank" rel="noopener">пользовательское соглашение</a>, <a href="/terms.html" target="_blank" rel="noopener">условия оферты</a> и <a href="/privacy.html" target="_blank" rel="noopener">политику конфиденциальности</a>. Чек придёт на указанный e-mail.</p>
+            <button type="submit" class="btn btn--dark btn--lg btn--block" id="buy" ${server.paid ? 'disabled' : ''}>${server.paid ? 'Уже оплачено' : buyLabel} ${icon.arrow}</button>
+            <p class="offer__legal">${freePromo ? 'Нажимая «Открыть полную книгу бесплатно», ты принимаешь <a href="/agreement.html" target="_blank" rel="noopener">пользовательское соглашение</a> и <a href="/privacy.html" target="_blank" rel="noopener">политику конфиденциальности</a>.' : 'Нажимая «Оплатить», ты принимаешь <a href="/agreement.html" target="_blank" rel="noopener">пользовательское соглашение</a>, <a href="/terms.html" target="_blank" rel="noopener">условия оферты</a> и <a href="/privacy.html" target="_blank" rel="noopener">политику конфиденциальности</a>. Чек придёт на указанный e-mail.'}</p>
           </form>
         </div>
       </main>
@@ -445,10 +448,22 @@
       track('buy_click');
       state.profile.email = email;
       btn.disabled = true;
-      btn.textContent = 'Готовим оплату…';
+      btn.textContent = freePromo ? 'Открываем доступ…' : 'Готовим оплату…';
       try {
         await flush();
         if (!server.exists) await api('PUT', '/api/state', { data: state }).then(() => { server.exists = true; });
+        if (freePromo) {
+          const res = await api('POST', '/api/promo/redeem', { email });
+          if (res.paid) {
+            server.paid = true;
+            server.purchased = true;
+            PROMO = null;
+            await flush();
+            renderPaidDone(true, true);
+            return;
+          }
+          throw new Error('promo_unavailable');
+        }
         // Платёжная система не подключена — показываем заглушку вместо счёта.
         if (!server.features.payments) { go('#/checkout'); return; }
         const res = await api('POST', '/api/pay', { email });
@@ -457,11 +472,17 @@
         if (!checkoutData?.payUrl) throw new Error('payment_failed');
         window.location.assign(checkoutData.payUrl);
       } catch (err) {
+        if (err.message === 'promo_unavailable') {
+          await loadState();
+          toast('Промокод больше не действует или лимит активаций исчерпан.');
+          renderOffer();
+          return;
+        }
         btn.disabled = false;
-        btn.innerHTML = `Оплатить ${PRICE} ${icon.arrow}`;
-        if (err.message === 'bad_email') showError('Проверь e-mail — на него придёт чек.');
+        btn.innerHTML = `${buyLabel} ${icon.arrow}`;
+        if (err.message === 'bad_email') showError(freePromo ? 'Проверь e-mail — к нему привяжем книгу.' : 'Проверь e-mail — на него придёт чек.');
         else if (err.message === 'payments_disabled') go('#/checkout');
-        else toast('Не получилось создать платёж. Попробуй ещё раз.');
+        else toast(freePromo ? 'Не получилось активировать промокод. Попробуй ещё раз.' : 'Не получилось создать платёж. Попробуй ещё раз.');
       }
     });
   }
@@ -543,7 +564,7 @@
   }
 
   // Экран полной версии: сразу после оплаты (first) или когда оплативший снова открывает предложение.
-  function renderPaidDone(first = true) {
+  function renderPaidDone(first = true, byPromo = false) {
     const giftOnly = FREE_FULL && !server.purchased;
     if (!state.book.paidSeen && !giftOnly) {
       state.book.paidSeen = true;
@@ -559,8 +580,8 @@
       <header class="offer__bar">${logo()}${fullBadge()}</header>
       <main class="offer__card paid">
         <span class="paid__icon" aria-hidden="true">${icon.check}</span>
-        <p class="eyebrow">${giftOnly ? 'Сейчас бесплатно' : first ? 'Оплата прошла' : 'Полная версия'}</p>
-        <h1>${giftOnly ? 'Полная книга сейчас бесплатна' : first ? 'Полная книга открыта — спасибо!' : 'Полная книга уже твоя'}</h1>
+        <p class="eyebrow">${giftOnly ? 'Сейчас бесплатно' : byPromo ? 'Промокод активирован' : first ? 'Оплата прошла' : 'Полная версия'}</p>
+        <h1>${giftOnly ? 'Полная книга сейчас бесплатна' : byPromo ? 'Полная книга открыта!' : first ? 'Полная книга открыта — спасибо!' : 'Полная книга уже твоя'}</h1>
         <p class="offer__text">${giftOnly ? 'Все главы и возможности открыты без оплаты. Твои ответы бесплатной части уже в книге.' : 'Доступ навсегда, без подписки. Твои ответы бесплатной части уже перенесены в книгу.'}</p>
         <ul class="paid__list">
           <li>${icon.check}<span><strong>${fullSize()}</strong> — от корней и семьи до того, что останется после тебя</span></li>

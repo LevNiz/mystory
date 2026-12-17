@@ -33,7 +33,7 @@ from .content import Content, gendered
 from .db import Database
 from .lava import Lava, verdict as lava_verdict
 from .telegram import Telegram, backup_bytes, esc as tg_esc, status_text
-from .pricing import PROMO_COOKIE, normalize_code, quote
+from .pricing import PROMO_COOKIE, normalize_code, promo_usable, quote
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("mystory")
@@ -710,6 +710,8 @@ async def check_payment(payment: dict[str, Any]) -> str:
             await asyncio.to_thread(db.mark_paid, payment["book_id"])
             if payment.get("email"):
                 await asyncio.to_thread(db.set_book_email, payment["book_id"], payment["email"])
+            if payment.get("promo"):
+                await asyncio.to_thread(db.increment_promo_uses, payment["promo"])
             await asyncio.to_thread(track, "paid", None, book, meta)
             promo = f" · промокод {tg_esc(payment['promo'])}" if payment.get("promo") else ""
             alert(
@@ -745,6 +747,8 @@ async def pay(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="bad_email")
 
     offer = await asyncio.to_thread(price_quote, request)
+    if offer["promo"] and offer["promo"].get("free"):
+        raise HTTPException(status_code=400, detail="free_promo")
     amount = offer["price"]
     promo_code = offer["promo"]["code"] if offer["promo"] else None
     existing = await asyncio.to_thread(db.open_payment, book["id"], 50 * 60)
@@ -847,13 +851,42 @@ async def pay_fail() -> Response:
     return RedirectResponse("/#/payment-failed", status_code=302)
 
 
+@app.post("/api/promo/redeem")
+async def redeem_promo(request: Request) -> Response:
+    """Активация промокода на 100% скидку: открывает полную книгу без оплаты."""
+    book = require_book(request)
+    if book["paid"]:
+        return JSONResponse({"paid": True})
+    body = await read_json(request)
+    email = str(body.get("email") or "").strip().lower()
+    if len(email) > 120 or not EMAIL.match(email):
+        raise HTTPException(status_code=400, detail="bad_email")
+    code = normalize_code(request.cookies.get(PROMO_COOKIE) or "")
+    if not code:
+        raise HTTPException(status_code=409, detail="promo_unavailable")
+    rate(f"promo-redeem:{client_ip(request)}", 3600, 20)
+    ok = await asyncio.to_thread(db.redeem_free_promo, code, book["id"], email)
+    if not ok:
+        raise HTTPException(status_code=409, detail="promo_unavailable")
+    await asyncio.to_thread(track, "promo_redeemed", request, book, {"promo": code})
+    alert(
+        f"🎁 <b>Бесплатный доступ по промокоду {tg_esc(code)}</b>\n"
+        f"книга {book['id'][:8]} · {tg_esc(email)}"
+    )
+    log.info("promo_redeemed book=%s promo=%s", book["id"], code)
+    response = JSONResponse({"paid": True})
+    response.delete_cookie(PROMO_COOKIE, path="/")
+    return response
+
+
 @app.get("/p/{code}")
 async def promo_link(code: str, request: Request) -> Response:
     """Ссылка с промокодом: считаем переход, запоминаем код в cookie и ведём на главную."""
     normalized = normalize_code(code)
     promo = await asyncio.to_thread(db.promo, normalized) if normalized else None
     response = RedirectResponse("/#/", status_code=302)
-    if promo and promo["active"]:
+    if promo_usable(promo):
+        assert promo is not None
         unique = request.cookies.get(PROMO_COOKIE) != promo["code"]
         await asyncio.to_thread(db.promo_visit, promo["code"], unique)
         await asyncio.to_thread(track, "promo_visit", request, None, {"promo": promo["code"]})
